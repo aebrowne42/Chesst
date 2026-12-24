@@ -1,0 +1,18 @@
+{
+  "settings": { "skyTop": "#262a30", "skyHorizon": "#262a30", "skyGround": "#262a30" },
+  "objects": [
+    {
+      "id": "camera",
+      "name": "Camera",
+      "position": [0, 0, 5],
+      "camera": {}
+    },
+    {
+      "id": "chess",
+      "name": "Chess",
+      "scripts": [
+        { "file": "scripts/chess.js" }
+      ]
+    }
+  ]
+}
