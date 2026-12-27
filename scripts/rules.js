@@ -13,8 +13,9 @@ export function createRules() {
   const men = new Uint8Array(32);       // squares of all pieces: white 0-15, black 16-31, the king always first
   const slot = new Uint8Array(128);     // where in `men` the piece on a square is
   const count = new Int32Array(2);
-  const past = new Int32Array(8 * 8192);  // what is needed to undo each move
+  const past = new Int32Array(16 * 8192);  // what is needed to undo each move, see `note`
   let side = 0, rights = 0, ep = 0, half = 0, lo = 0, hi = 0, pawnKey = 0, pawnCheck = 0, now = 0, firstMove = 1;
+  const menKey = new Int32Array(2);   // a fingerprint of the pieces of each side, without pawns
   let fresh = 0;   // moves since the last one that cannot be taken back (or a pass): only those can repeat a position
 
   // Steps: 0-3 straight, 4-7 diagonal, 8-15 knight.
@@ -52,11 +53,17 @@ export function createRules() {
     board[sq] = piece; men[place] = sq; slot[sq] = place;
   }
 
+  /** Writes down how things are before a move. The judge reads this too, to see what the last moves changed. */
+  function note(move, piece) {
+    const row = now++ * 16;
+    past[row] = rights | (ep << 4) | (piece << 12); past[row + 1] = pawnCheck; past[row + 2] = half; past[row + 3] = lo; past[row + 4] = hi;
+    past[row + 5] = pawnKey; past[row + 6] = move; past[row + 7] = fresh; past[row + 8] = menKey[0]; past[row + 9] = menKey[1];
+  }
+
   function make(move) {
     const from = move & 127, to = (move >> 7) & 127, taken = (move >> 14) & 15, promo = (move >> 18) & 7, kind = move >> 21;
-    const piece = board[from], row = now * 8;
-    past[row] = rights | (ep << 4); past[row + 1] = pawnCheck; past[row + 2] = half; past[row + 3] = lo; past[row + 4] = hi; past[row + 5] = pawnKey; past[row + 6] = move; past[row + 7] = fresh;
-    now++;
+    const piece = board[from];
+    note(move, piece);
     half++;
     fresh++;
     if (ep !== 0) { lo ^= epLo[ep]; hi ^= epHi[ep]; ep = 0; }
@@ -65,7 +72,7 @@ export function createRules() {
       const at = kind === 1 ? to + (side === 0 ? -16 : 16) : to;
       const z = (taken << 7) | at;
       lo ^= manLo[z]; hi ^= manHi[z];
-      if ((taken & 7) === 1) { pawnKey ^= manLo[z]; pawnCheck ^= manHi[z]; }
+      if ((taken & 7) === 1) { pawnKey ^= manLo[z]; pawnCheck ^= manHi[z]; } else menKey[side ^ 1] ^= manLo[z];
       const other = side ^ 1, last = men[(other << 4) + --count[other]], hole = slot[at];
       men[hole] = last; slot[last] = hole;
       board[at] = 0;
@@ -82,16 +89,17 @@ export function createRules() {
     if ((piece & 7) === 1) {
       half = fresh = 0;
       pawnKey ^= manLo[a]; pawnCheck ^= manHi[a];
-      if (promo === 0) { pawnKey ^= manLo[b]; pawnCheck ^= manHi[b]; }
+      if (promo === 0) { pawnKey ^= manLo[b]; pawnCheck ^= manHi[b]; } else menKey[side] ^= manLo[b];
       if (kind === 3) {
         // Only remember en passant when there is a pawn that could do it, or equal positions would look different.
         const enemy = piece ^ 8;
         if (board[(to - 1) & 255] === enemy || board[to + 1] === enemy) { ep = (from + to) >> 1; lo ^= epLo[ep]; hi ^= epHi[ep]; }
       }
-    } else if (kind === 2) {
+    } else menKey[side] ^= manLo[a] ^ manLo[b];
+    if (kind === 2) {
       const rookFrom = to > from ? to + 1 : to - 2, rookTo = to > from ? to - 1 : to + 1, rook = board[rookFrom];
       const c = (rook << 7) | rookFrom, d = (rook << 7) | rookTo;
-      lo ^= manLo[c] ^ manLo[d]; hi ^= manHi[c] ^ manHi[d];
+      lo ^= manLo[c] ^ manLo[d]; hi ^= manHi[c] ^ manHi[d]; menKey[side] ^= manLo[c] ^ manLo[d];
       board[rookFrom] = 0; board[rookTo] = rook;
       const p = slot[rookFrom];
       men[p] = rookTo; slot[rookTo] = p;
@@ -104,8 +112,9 @@ export function createRules() {
   }
 
   function undo() {
-    const row = --now * 8, move = past[row + 6];
-    rights = past[row] & 15; ep = past[row] >> 4; pawnCheck = past[row + 1]; half = past[row + 2]; lo = past[row + 3]; hi = past[row + 4]; pawnKey = past[row + 5]; fresh = past[row + 7];
+    const row = --now * 16, move = past[row + 6];
+    rights = past[row] & 15; ep = (past[row] >> 4) & 127; pawnCheck = past[row + 1]; half = past[row + 2]; lo = past[row + 3]; hi = past[row + 4];
+    pawnKey = past[row + 5]; fresh = past[row + 7]; menKey[0] = past[row + 8]; menKey[1] = past[row + 9];
     side ^= 1;
     if (move === 0) return;   // it was a pass
     const from = move & 127, to = (move >> 7) & 127, taken = (move >> 14) & 15, promo = (move >> 18) & 7, kind = move >> 21;
@@ -123,8 +132,7 @@ export function createRules() {
 
   /** Give the turn away without moving. Not allowed in chess, but the bot learns a lot from imagining it. */
   function pass() {
-    const row = now++ * 8;
-    past[row] = rights | (ep << 4); past[row + 1] = pawnCheck; past[row + 2] = half; past[row + 3] = lo; past[row + 4] = hi; past[row + 5] = pawnKey; past[row + 6] = 0; past[row + 7] = fresh;
+    note(0, 0);
     if (ep !== 0) { lo ^= epLo[ep]; hi ^= epHi[ep]; ep = 0; }
     half++;
     fresh = 0;
@@ -152,14 +160,32 @@ export function createRules() {
 
   const inCheck = () => attacked(men[side << 4], side ^ 1);
 
+  /** Does a slider of side `by` look at the king from behind square `from`, now that nothing stands there any more? */
+  function uncovered(king, from, by) {
+    if ((reach[from - king + 119] & 32) === 0) return false;
+    const step = toward[from - king + 119];
+    let sq = king + step;
+    while ((sq & 0x88) === 0 && board[sq] === 0) sq += step;
+    if ((sq & 0x88) !== 0) return false;
+    const type = board[sq] & 7;
+    return board[sq] >> 3 === by && type >= 3 && type <= 5 && (reach[king - sq + 119] & (1 << type)) !== 0;
+  }
+
   /** Do a move, unless it would leave the own king in check. */
   function tryMove(move, checked) {
-    const from = move & 127, king = men[side << 4];
-    // Most moves cannot expose the king: only when it is in check already, moves itself, or the piece stood on a line with it.
-    const doubt = checked || from === king || (move >> 21) === 1 || (reach[from - king + 119] & 32) !== 0;
+    const from = move & 127, me = side, king = men[me << 4];
     make(move);
-    if (doubt && attacked(men[(side ^ 1) << 4], side)) { undo(); return false; }
+    // Most moves cannot expose the king: only when it is in check already, moves itself, or the piece stood on a line with it.
+    if (checked || from === king || move >> 21 === 1 ? attacked(men[me << 4], me ^ 1) : uncovered(king, from, me ^ 1)) { undo(); return false; }
     return true;
+  }
+
+  /** Is the side to move in check, now that this move was made? Only the piece that moved, or one behind it, can give check. */
+  function gaveCheck(move) {
+    const from = move & 127, to = (move >> 7) & 127, king = men[side << 4], by = side ^ 1, d = king - to + 119, type = board[to] & 7;
+    if (move >> 21 === 1 || move >> 21 === 2) return attacked(king, by);
+    if (type === 1 ? (reach[d] & (2 >> by)) !== 0 : (reach[d] & (1 << type)) !== 0 && (type === 2 || clear(to, king, toward[d]))) return true;
+    return uncovered(king, from, by);
   }
 
   /** Writes all captures and promotions to a queen into the list, from place n on. Returns where the list ends. The king may still be in check. */
@@ -252,44 +278,68 @@ export function createRules() {
 
   // What a trade on one square wins or loses, when both sides keep taking back with their cheapest piece.
   const WORTH = new Int32Array([0, 100, 310, 320, 500, 950, 20000, 0]);
-  const gain = new Int32Array(40), lifted = new Int32Array(80);
-  function trade(move) {
-    const from = move & 127, to = (move >> 7) & 127, promo = (move >> 18) & 7;
-    let n = 0, up = 0, by = side, at = from, standing = WORTH[promo === 0 ? board[from] & 7 : promo];
-    gain[0] = WORTH[(move >> 14) & 7] + (promo === 0 ? 0 : WORTH[promo] - 100);
-    if (move >> 21 === 1) { const e = to + (side === 0 ? -16 : 16); lifted[up++] = e; lifted[up++] = board[e]; board[e] = 0; }
+  const lifted = new Int32Array(80), near = new Int32Array(32);
+
+  /** Adds to `near` all pieces of a side (but not the one on `from`) that could come to a square if nothing stood in the way. */
+  function gather(by, from, to, n) {
+    for (let i = by << 4, end = i + count[by]; i < end; i++) {
+      const sq = men[i], type = board[sq] & 7;
+      if ((reach[to - sq + 119] & (type === 1 ? 2 >> by : 1 << type)) !== 0 && sq !== from) near[n++] = sq;
+    }
+    return n;
+  }
+
+  /** Where the cheapest of these stands that can really get there, or -1. */
+  function cheapest(by, to, n) {
+    let best = 7, at = -1;
+    for (let i = 0; i < n; i++) {
+      const sq = near[i], piece = board[sq], type = piece & 7;
+      if (type === 0 || type >= best || piece >> 3 !== by || (type >= 3 && type <= 5 && !clear(sq, to, toward[to - sq + 119]))) continue;
+      best = type; at = sq;
+    }
+    return at;
+  }
+
+  /** Does this move bring less than `limit` that way? (0: does it lose something?) Stops as soon as that is clear. */
+  function loses(move, limit) {
+    const from = move & 127, to = (move >> 7) & 127, promo = (move >> 18) & 7, me = side;
+    // `sum`: what the side that took last has won if its piece is lost too, compared with the limit.
+    let sum = WORTH[(move >> 14) & 7] + (promo === 0 ? 0 : WORTH[promo] - 100) - limit;
+    if (sum < 0) return true;       // not enough, even if nobody takes back
+    sum -= WORTH[promo === 0 ? board[from] & 7 : promo];
+    if (sum >= 0) return false;     // enough, even if the piece is lost
+    let n = gather(me ^ 1, from, to, 0), up = 0, by = me, bad = false, both = false;
+    if (n === 0) return false;      // nobody is even near
+    lifted[up++] = from; lifted[up++] = board[from]; board[from] = 0;
+    if (move >> 21 === 1) { const e = to + (me === 0 ? -16 : 16); lifted[up++] = e; lifted[up++] = board[e]; board[e] = 0; }
     for (;;) {
-      lifted[up++] = at; lifted[up++] = board[at]; board[at] = 0;
       by ^= 1;
-      let best = 7; at = -1;
-      for (let i = by << 4, end = i + count[by]; i < end; i++) {
-        const sq = men[i], type = board[sq] & 7, d = to - sq + 119;
-        if (type === 0 || type >= best || board[sq] >> 3 !== by) continue;
-        if (type === 1) { if ((reach[d] & (2 >> by)) === 0) continue; }
-        else if ((reach[d] & (1 << type)) === 0 || (type !== 2 && type !== 6 && !clear(sq, to, toward[d]))) continue;
-        best = type; at = sq;
-        if (type === 1) break;
-      }
-      if (at < 0) break;
-      n++;
-      gain[n] = standing - gain[n - 1];
-      standing = WORTH[best];
+      if (by === me && !both) { n = gather(me, from, to, n); both = true; }
+      const at = cheapest(by, to, n);
+      if (at < 0) break;            // nobody can take back: the last one to take keeps it
+      const piece = board[at];
+      lifted[up++] = at; lifted[up++] = piece; board[at] = 0;
+      bad = !bad;
+      sum = -sum - 1 - WORTH[piece & 7];
+      if (sum < 0) continue;
+      // Enough, even if this piece is lost too. Only a king must not take when the square is protected.
+      if ((piece & 7) === 6) { if (!both) n = gather(me, from, to, n); if (cheapest(by ^ 1, to, n) >= 0) bad = !bad; }
+      break;
     }
     while (up > 0) { up -= 2; board[lifted[up]] = lifted[up + 1]; }
-    for (; n > 0; n--) if (-gain[n] < gain[n - 1]) gain[n - 1] = -gain[n];
-    return gain[0];
+    return bad;
   }
 
   /** How often this exact position was on the board before. */
   function repeats() {
     let n = 0;
-    for (let i = now - 4, end = Math.max(0, now - fresh); i >= end; i -= 2) if (past[i * 8 + 3] === lo && past[i * 8 + 4] === hi) n++;
+    for (let i = now - 4, end = Math.max(0, now - fresh); i >= end; i -= 2) if (past[i * 16 + 3] === lo && past[i * 16 + 4] === hi) n++;
     return n;
   }
 
   /** Was this exact position on the board before? */
   function seen() {
-    for (let i = now - 4, end = Math.max(0, now - fresh); i >= end; i -= 2) if (past[i * 8 + 3] === lo && past[i * 8 + 4] === hi) return true;
+    for (let i = now - 4, end = Math.max(0, now - fresh); i >= end; i -= 2) if (past[i * 16 + 3] === lo && past[i * 16 + 4] === hi) return true;
     return false;
   }
 
@@ -339,10 +389,10 @@ export function createRules() {
       if (board[(behind - 1) & 255] !== pawn && board[behind + 1] !== pawn) ep = 0;
     }
     half = Number(since); fresh = 0; firstMove = Number(number);
-    lo = rightsLo[rights]; hi = rightsHi[rights]; pawnKey = pawnCheck = 0;
+    lo = rightsLo[rights]; hi = rightsHi[rights]; pawnKey = pawnCheck = 0; menKey.fill(0);
     if (ep !== 0) { lo ^= epLo[ep]; hi ^= epHi[ep]; }
     if (side === 1) { lo ^= sideLo; hi ^= sideHi; }
-    for (const [piece, sq] of found) { const z = (piece << 7) | sq; lo ^= manLo[z]; hi ^= manHi[z]; if ((piece & 7) === 1) { pawnKey ^= manLo[z]; pawnCheck ^= manHi[z]; } }
+    for (const [piece, sq] of found) { const z = (piece << 7) | sq; lo ^= manLo[z]; hi ^= manHi[z]; if ((piece & 7) === 1) { pawnKey ^= manLo[z]; pawnCheck ^= manHi[z]; } else menKey[piece >> 3] ^= manLo[z]; }
   }
 
   function toFen() {
@@ -385,8 +435,8 @@ export function createRules() {
 
   load();
   return {
-    board, men, count, reach, toward, STEPS, FIRST, LAST,
-    make, undo, pass, tryMove, attacked, inCheck, loudMoves, quietMoves, possible, trade, repeats, seen, bare,
+    board, men, count, past, menKey, reach, toward, STEPS, FIRST, LAST,
+    make, undo, pass, tryMove, attacked, inCheck, gaveCheck, loudMoves, quietMoves, possible, loses, repeats, seen, bare,
     moves, load, toFen, write, ending, squareName,
     side: () => side, half: () => half, lo: () => lo, hi: () => hi, pawnKey: () => pawnKey, pawnCheck: () => pawnCheck, played: () => now,
   };

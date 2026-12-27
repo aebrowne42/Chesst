@@ -2,6 +2,7 @@
 import { Script, ui, audio, save, time } from 'spritez';
 import { createRules } from './rules.js';
 import { Thinker } from './thinker.js';
+import { Stockfish } from './stockfish.js';
 import { openingMove } from './openings.js';
 import { picture } from './pieces.js';
 import { looks } from './looks.js';
@@ -9,19 +10,31 @@ import { looks } from './looks.js';
 // depth: how many moves it looks ahead. slip: how badly it misjudges moves (100 is about one pawn).
 // The last level has no limit but time: the setting `bestSeconds`. book: starts with openings it knows.
 const LEVELS = [
-  { name: 'Beginner', depth: 1, slip: 230 },
-  { name: 'Easy', depth: 2, slip: 100 },
-  { name: 'Medium', depth: 3, slip: 45 },
-  { name: 'Hard', depth: 4, slip: 18, book: true },
-  { name: 'Expert', depth: 5, book: true },
-  { name: 'Master', depth: 7, book: true },
+  { name: 'Beginner', depth: 1, slip: 220 },
+  { name: 'Easy', depth: 2, slip: 105 },
+  { name: 'Medium', depth: 3, slip: 95 },
+  { name: 'Hard', depth: 4, slip: 40, book: true },
+  { name: 'Expert', depth: 4, book: true },
+  { name: 'Master', depth: 6, book: true },
   { name: 'Full strength', book: true },
 ];
+// Another chess program, to watch our bot play against. elo: how strong it pretends to be (1320 to 3190; 0: as strong as it can).
+// It always thinks for `bestSeconds`, like our strongest bot.
+const STOCKFISH = [
+  { name: 'Stockfish 1400', elo: 1400 },
+  { name: 'Stockfish 1800', elo: 1800 },
+  { name: 'Stockfish 2200', elo: 2200 },
+  { name: 'Stockfish 2600', elo: 2600 },
+  { name: 'Stockfish 3000', elo: 3000 },
+  { name: 'Stockfish 3190', elo: 3190 },
+  { name: 'Stockfish, no limit', elo: 0 },
+];
+const PLAYERS = [...LEVELS, ...STOCKFISH];
 const SIDES = ['White', 'Black'];
 const from = (move) => move & 127, to = (move) => (move >> 7) & 127, taken = (move) => (move >> 14) & 15, promotion = (move) => (move >> 18) & 7;
 
 export default class Chess extends Script {
-  static props = { bestSeconds: 3, pause: 0.5, sounds: true };   // bestSeconds: how long the strongest bot may think. pause: shortest time between moves
+  static props = { bestSeconds: 3, pause: 0.5, sounds: true };   // bestSeconds: how long the strongest bot and Stockfish may think. pause: shortest time between moves
 
   start() {
     this.rules = createRules();
@@ -40,7 +53,8 @@ export default class Chess extends Script {
   // ---- Building the screen ----
 
   build() {
-    const levels = LEVELS.map((l, i) => `<option value="${i}">${l.name}</option>`).join('');
+    const options = (list) => list.map((l) => `<option value="${PLAYERS.indexOf(l)}">${l.name}</option>`).join(''), levels = options(LEVELS);
+    const players = `<optgroup label="Our bot">${levels}</optgroup><optgroup label="Stockfish">${options(STOCKFISH)}</optgroup>`;
     this.page = ui.html('chess', `${looks}<div class="chess">
       <div class="board"></div>
       <div class="side">
@@ -52,8 +66,8 @@ export default class Chess extends Script {
       <div class="cover menu"><div class="box"><h1>New game</h1>
         <div class="who"><button data-who="white">Play white</button><button data-who="black">Play black</button><button data-who="watch" class="wide">Watch two bots</button></div>
         <label data-for="play">Bot <select name="bot">${levels}</select></label>
-        <label data-for="watch">White bot <select name="white">${levels}</select></label>
-        <label data-for="watch">Black bot <select name="black">${levels}</select></label>
+        <label data-for="watch">White bot <select name="white">${players}</select></label>
+        <label data-for="watch">Black bot <select name="black">${players}</select></label>
         <button data-do="start" class="main">Start</button><button data-do="close">Back to the game</button></div></div>
       <div class="cover choose off"><div class="promo"></div></div>
     </div>`, { at: 'screen' });
@@ -118,6 +132,7 @@ export default class Chess extends Script {
     this.flipped = who === 'black';
     this.started = true;
     this.reset();
+    this.thinkers = this.bots.map((bot) => (STOCKFISH.includes(PLAYERS[bot]) ? new Stockfish() : new Thinker()));
     this.showMenu(false);
   }
 
@@ -131,7 +146,7 @@ export default class Chess extends Script {
   }
 
   askBot() {
-    const level = LEVELS[this.mover], moves = this.played.map((p) => p.move);
+    const level = PLAYERS[this.mover], moves = this.played.map((p) => p.move);
     this.asked = true;
     this.ready = time.now + this.pause;
     const known = level.book && openingMove(this.played.map((p) => p.text));
@@ -141,7 +156,7 @@ export default class Chess extends Script {
       this.showThought();
       if (this.answer) return;
     }
-    const side = this.rules.side(), how = { depth: level.depth ?? 100, slip: level.slip ?? 0, seconds: this.bestSeconds };
+    const side = this.rules.side(), how = { depth: level.depth ?? 100, slip: level.slip ?? 0, elo: level.elo, seconds: this.bestSeconds };
     this.thinkers[side].ask(moves, how, (answer) => { this.answer = answer.move; }, (thought) => {
       this.thought = { ...thought, side, line: this.inWords(thought.line) };
       this.showThought();
@@ -265,7 +280,7 @@ export default class Chess extends Script {
       : this.paused ? 'Paused'
       : this.mover !== null ? `${this.watching ? turn : 'The bot'} is thinking…`
       : rules.inCheck() ? 'You are in check' : 'Your move';
-    const name = (level) => (level === null ? 'You' : LEVELS[level].name);
+    const name = (level) => (level === null ? 'You' : PLAYERS[level].name);
     this.$('.players').textContent = this.started ? `White: ${name(this.bots[0])} · Black: ${name(this.bots[1])}` : '';
     const list = this.$('.moves');
     list.innerHTML = this.played.map(({ text }, i) => `${i % 2 ? '' : `<i>${i / 2 + 1}.</i>`}<span${i === this.played.length - 1 ? ' class="now"' : ''}>${text}</span>`).join('');
